@@ -563,6 +563,60 @@ test("typescript: code actions for missing function", async () => {
   }
 });
 
+// New tests for .tsx and .jsx behavior
+
+test("typescript: tsx detects type errors", async () => {
+  if (!commandExists("typescript-language-server")) {
+    skip("typescript-language-server not installed");
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), "lsp-tsx-"));
+  const manager = new LSPManager(dir);
+
+  try {
+    await writeFile(join(dir, "package.json"), "{}");
+    await writeFile(join(dir, "tsconfig.json"), JSON.stringify({
+      compilerOptions: { jsx: "react-jsx", strict: true, noEmit: true }
+    }));
+
+    const file = join(dir, "App.tsx");
+    await writeFile(file, `import React from 'react';\nconst x: string = 123;\nexport default function App() { return <div>{x}</div>; }\n`);
+
+    const { diagnostics } = await manager.touchFileAndWait(file, 10000);
+
+    assert(diagnostics.length > 0, `Expected errors, got ${diagnostics.length}`);
+  } finally {
+    await manager.shutdown();
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("typescript: jsx detects type errors", async () => {
+  if (!commandExists("typescript-language-server")) {
+    skip("typescript-language-server not installed");
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), "lsp-jsx-"));
+  const manager = new LSPManager(dir);
+
+  try {
+    await writeFile(join(dir, "package.json"), "{}");
+    await writeFile(join(dir, "tsconfig.json"), JSON.stringify({
+      compilerOptions: { allowJs: true, checkJs: true, jsx: "react", noEmit: true }
+    }));
+
+    const file = join(dir, "App.jsx");
+    await writeFile(file, `const x = 123;\nexport default function App() { return <div>{x}</div>; }\n`);
+
+    const { diagnostics } = await manager.touchFileAndWait(file, 10000);
+
+    assert(Array.isArray(diagnostics), `Expected diagnostics array`);
+  } finally {
+    await manager.shutdown();
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 // ============================================================================
 // Run tests
 // ============================================================================

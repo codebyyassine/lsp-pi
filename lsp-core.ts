@@ -94,17 +94,25 @@ export interface FileDiagnosticsResult { items: FileDiagnosticItem[]; }
 // Utilities
 const SEARCH_PATHS = [
   ...(process.env.PATH?.split(path.delimiter) || []),
+  // common global npm bin (Windows): %APPDATA%/npm
+  ...(process.env.APPDATA ? [path.join(process.env.APPDATA, 'npm')] : []),
+  // common npm global on *nix if users configured ~/.npm-global
+  path.join(os.homedir(), '.npm-global', 'bin'),
   "/usr/local/bin", "/opt/homebrew/bin",
   `${process.env.HOME}/.pub-cache/bin`, `${process.env.HOME}/fvm/default/bin`,
   `${process.env.HOME}/go/bin`, `${process.env.HOME}/.cargo/bin`,
-];
+].filter(Boolean as any);
+
 
 function which(cmd: string): string | undefined {
-  const ext = process.platform === "win32" ? ".exe" : "";
+  const exts = process.platform === "win32" ? [".cmd", ".exe", ".ps1", ""] : [""];
   for (const dir of SEARCH_PATHS) {
-    const full = path.join(dir, cmd + ext);
-    try { if (fs.existsSync(full) && fs.statSync(full).isFile()) return full; } catch {}
+    for (const e of exts) {
+      const full = path.join(dir, cmd + e);
+      try { if (fs.existsSync(full) && fs.statSync(full).isFile()) return full; } catch {}
+    }
   }
+  return undefined;
 }
 
 function normalizeFsPath(p: string): string {
@@ -147,7 +155,7 @@ function simpleSpawn(bin: string, args: string[] = ["--stdio"]) {
   return async (root: string) => {
     const cmd = which(bin);
     if (!cmd) return undefined;
-    return { process: spawn(cmd, args, { cwd: root, stdio: ["pipe", "pipe", "pipe"] }) };
+    return { process: spawn(cmd, args, { cwd: root, stdio: ["pipe", "pipe", "pipe"], shell: process.platform === 'win32' }) };
   };
 }
 
@@ -388,7 +396,7 @@ export const LSP_SERVERS: LSPServerConfig[] = [
       const local = path.join(root, "node_modules/.bin/typescript-language-server");
       const cmd = fs.existsSync(local) ? local : which("typescript-language-server");
       if (!cmd) return undefined;
-      return { process: spawn(cmd, ["--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"] }) };
+      return { process: spawn(cmd, ["--stdio"], { cwd: root, stdio: ["pipe", "pipe", "pipe"], shell: process.platform === 'win32' }) };
     },
   },
   { id: "vue", extensions: [".vue"], findRoot: (f, cwd) => findRoot(f, cwd, ["package.json", "vite.config.ts", "vite.config.js"]), spawn: simpleSpawn("vue-language-server") },
@@ -530,16 +538,14 @@ export class LSPManager {
       };
 
       conn.onNotification("textDocument/publishDiagnostics", (params: { uri: string; diagnostics: Diagnostic[] }) => {
-        const fpRaw = decodeURIComponent(new URL(params.uri).pathname);
-        const fp = normalizeFsPath(fpRaw);
+        try {
+          const fp = normalizeFsPath(uriToPath(params.uri));
 
-        client.diagnostics.set(fp, params.diagnostics);
-        // Notify both raw and normalized paths (macOS often reports /private/var vs /var)
-        const listeners1 = client.listeners.get(fp);
-        const listeners2 = fp !== fpRaw ? client.listeners.get(fpRaw) : undefined;
+          client.diagnostics.set(fp, params.diagnostics);
 
-        listeners1?.slice().forEach(fn => { try { fn(); } catch { /* listener error */ } });
-        listeners2?.slice().forEach(fn => { try { fn(); } catch { /* listener error */ } });
+          const listeners1 = client.listeners.get(fp);
+          listeners1?.slice().forEach(fn => { try { fn(); } catch { /* listener error */ } });
+        } catch (e) { /* ignore */ }
       });
 
       // Handle errors to prevent crashes
@@ -581,20 +587,21 @@ export class LSPManager {
         conn.sendNotification("workspace/didChangeConfiguration", { settings: handle.initOptions });
       }
       return client;
-    } catch { this.broken.add(k); return undefined; }
+    } catch (e) { this.broken.add(k); return undefined; }
   }
 
   async getClientsForFile(filePath: string): Promise<LSPClient[]> {
-    const ext = path.extname(filePath);
+    const ext = path.extname(filePath).toLowerCase();
     const absPath = path.isAbsolute(filePath) ? filePath : path.resolve(this.cwd, filePath);
     const clients: LSPClient[] = [];
+
 
     for (const config of LSP_SERVERS) {
       if (!config.extensions.includes(ext)) continue;
       const root = config.findRoot(absPath, this.cwd);
       if (!root) continue;
       const k = this.key(config.id, root);
-      if (this.broken.has(k)) continue;
+      if (this.broken.has(k)) { continue; }
 
       const existing = this.clients.get(k);
       if (existing) { clients.push(existing); continue; }
@@ -614,11 +621,11 @@ export class LSPManager {
     const abs = path.isAbsolute(fp) ? fp : path.resolve(this.cwd, fp);
     return normalizeFsPath(abs);
   }
-  private langId(fp: string) { return LANGUAGE_IDS[path.extname(fp)] || "plaintext"; }
+  private langId(fp: string) { return LANGUAGE_IDS[path.extname(fp).toLowerCase()] || "plaintext"; }
   private readFile(fp: string): string | null { try { return fs.readFileSync(fp, "utf-8"); } catch { return null; } }
 
   private explainNoLsp(absPath: string): string {
-    const ext = path.extname(absPath);
+    const ext = path.extname(absPath).toLowerCase();
 
     if (ext === ".kt" || ext === ".kts") {
       const root = findRootKotlin(absPath, this.cwd);
@@ -1097,8 +1104,18 @@ export function filterDiagnosticsBySeverity(diags: Diagnostic[], filter: Severit
 
 // URI utilities
 export function uriToPath(uri: string): string {
-  if (uri.startsWith("file://")) try { return fileURLToPath(uri); } catch {}
-  return uri;
+  if (!uri || typeof uri !== 'string') return uri;
+  if (!uri.startsWith("file://")) return uri;
+  try {
+    return fileURLToPath(uri);
+  } catch {
+    try {
+      // Fallback for uncommon/posix-style file URLs on Windows
+      return decodeURIComponent(new URL(uri).pathname);
+    } catch {
+      return uri;
+    }
+  }
 }
 
 // Symbol search

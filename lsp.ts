@@ -272,7 +272,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   function getServerConfig(filePath: string) {
-    const ext = path.extname(filePath);
+    const ext = path.extname(filePath).toLowerCase();
     return LSP_SERVERS.find((s) => s.extensions.includes(ext));
   }
 
